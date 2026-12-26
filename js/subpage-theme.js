@@ -1,8 +1,23 @@
-/* 子页面主题切换：与首页共用 localStorage key => 记忆/同步深浅色状态 */
+/* 子页面主题与隐藏入口：
+ * - 与首页共用 localStorage key: setutime_dark_mode（记忆/同步深浅色）
+ * - 主题按钮放在标题栏内（非悬浮）
+ * - 与首页一致：连续点击主题按钮 5 次打开隐藏入口弹窗，密码校验走同一 API
+ */
 (function () {
   var STORAGE_KEY = 'setutime_dark_mode';
+  var HIDDEN_ENTRY_API = 'https://dl.setutime.top/api/hidden-entry/check';
+  var HIDDEN_ENTRY_TRIGGER_WINDOW = 1500;
+  var HIDDEN_ENTRY_TRIGGER_COUNT = 5;
+  var OWNED_SITE_HOSTS = ['setutime.com', 'www.setutime.com', 'setutime.top', 'setu.mom', 'www.setu.mom'];
   var root = document.documentElement;
   var buttonId = 'darkModeToggle';
+
+  var hiddenEntryTapTimes = [];
+  var hiddenEntryBusy = false;
+  var touchTapAt = 0;
+  var touchTapTriggeredHidden = false;
+
+  /* ---------------------------------------------------------------- 存储 */
 
   function readStored() {
     try {
@@ -19,6 +34,8 @@
       /* localStorage 不可用时仅在当前页生效 */
     }
   }
+
+  /* ---------------------------------------------------------------- 主题 */
 
   function getThemeColorMeta() {
     var meta = document.getElementById('meta-theme-color');
@@ -41,7 +58,7 @@
 
   function syncMetaThemeColor() {
     var isDark = root.classList.contains('dark-theme');
-    getThemeColorMeta().setAttribute('content', isDark ? '#111827' : '#fafafa');
+    getThemeColorMeta().setAttribute('content', isDark ? '#232323' : '#fafafa');
   }
 
   function applyTheme(isDark) {
@@ -55,8 +72,10 @@
     writeStored(next ? 'true' : 'false');
   }
 
+  /* ---------------------------------------------------------------- 主题按钮 */
+
   function createToggleButton() {
-    if (document.getElementById(buttonId)) return;
+    if (document.getElementById(buttonId)) return null;
 
     var button = document.createElement('button');
     button.type = 'button';
@@ -80,9 +99,217 @@
         '<path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>' +
       '</svg>';
 
-    button.addEventListener('click', toggleTheme);
-    document.body.appendChild(button);
+    button.addEventListener('pointerdown', function (event) {
+      if (!event.pointerType || event.pointerType === 'mouse') return;
+      if (event.button !== 0) return;
+      touchTapAt = Date.now();
+      touchTapTriggeredHidden = registerHiddenEntryTap();
+    });
+
+    button.addEventListener('click', function () {
+      if (touchTapAt && Date.now() - touchTapAt <= 1200) {
+        var triggeredHidden = touchTapTriggeredHidden;
+        touchTapAt = 0;
+        touchTapTriggeredHidden = false;
+        if (triggeredHidden) return;
+        toggleTheme();
+        return;
+      }
+      if (registerHiddenEntryTap()) return;
+      toggleTheme();
+    });
+
+    /* 按钮跟随标题栏，不悬浮在页面之上 */
+    var host = document.querySelector('.header') || document.querySelector('.container') || document.body;
+    host.appendChild(button);
+    return button;
   }
+
+  /* ---------------------------------------------------------------- 隐藏入口 */
+
+  function registerHiddenEntryTap() {
+    var now = Date.now();
+    hiddenEntryTapTimes = hiddenEntryTapTimes.filter(function (time) {
+      return now - time <= HIDDEN_ENTRY_TRIGGER_WINDOW;
+    });
+    hiddenEntryTapTimes.push(now);
+    if (hiddenEntryTapTimes.length >= HIDDEN_ENTRY_TRIGGER_COUNT) {
+      hiddenEntryTapTimes = [];
+      openHiddenEntryDialog();
+      return true;
+    }
+    return false;
+  }
+
+  function ensureHiddenEntryDialog() {
+    if (document.getElementById('hiddenEntryOverlay')) return;
+
+    var overlay = document.createElement('div');
+    overlay.className = 'hidden-entry-overlay';
+    overlay.id = 'hiddenEntryOverlay';
+    overlay.setAttribute('aria-hidden', 'true');
+    overlay.innerHTML =
+      '<form class="hidden-entry-dialog" id="hiddenEntryForm" role="dialog" aria-modal="true" aria-labelledby="hiddenEntryTitle">' +
+        '<div class="hidden-entry-top">' +
+          '<h2 class="hidden-entry-title" id="hiddenEntryTitle">隐藏入口</h2>' +
+          '<button type="button" class="hidden-entry-close" id="hiddenEntryClose" aria-label="关闭">' +
+            '<svg viewBox="0 0 24 24" aria-hidden="true"><line x1="6" y1="6" x2="18" y2="18"></line><line x1="18" y1="6" x2="6" y2="18"></line></svg>' +
+          '</button>' +
+        '</div>' +
+        '<input type="password" class="hidden-entry-input" id="hiddenEntryInput" autocomplete="off" inputmode="numeric" placeholder="输入本期密码" aria-label="本期密码">' +
+        '<div class="hidden-entry-error" id="hiddenEntryError" role="alert"></div>' +
+        '<button type="submit" class="hidden-entry-submit" id="hiddenEntrySubmit">进入</button>' +
+      '</form>';
+
+    document.body.appendChild(overlay);
+    overlay.inert = true;
+
+    overlay.addEventListener('keydown', function (event) {
+      if (event.key !== 'Tab') return;
+      var focusables = Array.prototype.slice
+        .call(overlay.querySelectorAll('button:not([disabled]), input:not([disabled])'))
+        .filter(function (node) {
+          return node.offsetParent !== null || node === document.activeElement;
+        });
+      if (!focusables.length) return;
+      var first = focusables[0];
+      var last = focusables[focusables.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    });
+    /* 与首页一致：点击遮罩空白处不关闭，仅关闭按钮或 Esc 关闭 */
+    document.addEventListener('keydown', function (event) {
+      if (event.key !== 'Escape') return;
+      closeHiddenEntryDialog();
+    });
+
+    document.getElementById('hiddenEntryClose').addEventListener('click', closeHiddenEntryDialog);
+    document.getElementById('hiddenEntryForm').addEventListener('submit', submitHiddenEntry);
+  }
+
+  function openHiddenEntryDialog() {
+    ensureHiddenEntryDialog();
+    var overlay = document.getElementById('hiddenEntryOverlay');
+    var input = document.getElementById('hiddenEntryInput');
+    var error = document.getElementById('hiddenEntryError');
+    var submit = document.getElementById('hiddenEntrySubmit');
+    if (!overlay || !input) return;
+
+    hiddenEntryBusy = false;
+    input.value = '';
+    if (error) error.textContent = '';
+    if (submit) {
+      submit.disabled = false;
+      submit.textContent = '进入';
+    }
+    overlay.inert = false;
+    overlay.classList.add('active');
+    overlay.setAttribute('aria-hidden', 'false');
+    document.body.classList.add('dialog-open');
+    window.setTimeout(function () {
+      input.focus();
+    }, 80);
+  }
+
+  function closeHiddenEntryDialog() {
+    var overlay = document.getElementById('hiddenEntryOverlay');
+    if (!overlay || !overlay.classList.contains('active')) return;
+    overlay.classList.remove('active');
+    overlay.setAttribute('aria-hidden', 'true');
+    overlay.inert = true;
+    document.body.classList.remove('dialog-open');
+    var button = document.getElementById(buttonId);
+    if (button && typeof button.focus === 'function') {
+      try {
+        button.focus({ preventScroll: true });
+      } catch (error) {
+        button.focus();
+      }
+    }
+  }
+
+  function isOwnedSiteHost(hostname) {
+    return OWNED_SITE_HOSTS.indexOf(String(hostname || '').toLowerCase()) !== -1;
+  }
+
+  function resolveHiddenEntryUrl(value) {
+    var raw = String(value || '').trim();
+    if (!raw) return '';
+    if (raw.charAt(0) === '/') return window.location.origin + raw;
+    try {
+      var target = new URL(raw);
+      if (target.protocol !== 'http:' && target.protocol !== 'https:') return '';
+      if (isOwnedSiteHost(target.hostname)) {
+        return window.location.origin + target.pathname + target.search + target.hash;
+      }
+      return target.href;
+    } catch (error) {
+      return window.location.origin + '/' + raw.replace(/^\/+/, '');
+    }
+  }
+
+  function resetHiddenEntrySubmit() {
+    hiddenEntryBusy = false;
+    var submit = document.getElementById('hiddenEntrySubmit');
+    if (submit) {
+      submit.disabled = false;
+      submit.textContent = '进入';
+    }
+  }
+
+  function submitHiddenEntry(event) {
+    event.preventDefault();
+    if (hiddenEntryBusy) return;
+
+    var input = document.getElementById('hiddenEntryInput');
+    var error = document.getElementById('hiddenEntryError');
+    var submit = document.getElementById('hiddenEntrySubmit');
+    var code = input ? input.value.trim() : '';
+    if (!code) {
+      if (error) error.textContent = '请输入本期密码';
+      return;
+    }
+
+    hiddenEntryBusy = true;
+    if (error) error.textContent = '';
+    if (submit) {
+      submit.disabled = true;
+      submit.textContent = '验证中...';
+    }
+
+    var query = new URLSearchParams({ code: code, siteOrigin: window.location.origin });
+
+    fetch(HIDDEN_ENTRY_API + '?' + query.toString(), {
+      method: 'GET',
+      cache: 'no-store',
+      referrerPolicy: 'no-referrer'
+    })
+      .then(function (response) {
+        return response.json();
+      })
+      .then(function (data) {
+        if (data && data.success && data.url) {
+          var targetUrl = resolveHiddenEntryUrl(data.url);
+          if (targetUrl) {
+            window.location.href = targetUrl;
+            return;
+          }
+        }
+        if (error) error.textContent = data && data.msg ? data.msg : '入口密码不正确';
+        resetHiddenEntrySubmit();
+      })
+      .catch(function () {
+        if (error) error.textContent = '网络异常，请稍后重试';
+        resetHiddenEntrySubmit();
+      });
+  }
+
+  /* ---------------------------------------------------------------- 同步 */
 
   function watchStorageSync() {
     window.addEventListener('storage', function (event) {
